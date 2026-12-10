@@ -2,7 +2,7 @@ name: kick-hourly
 
 on:
   schedule:
-    - cron: "30 * * * *"   # minuto 30 de cada hora (UTC)
+    - cron: "15,45 * * * *"   # minuto 15 y 45 de cada hora (UTC)
   workflow_dispatch:        # permite lanzarlo a mano desde la pestaña Actions
 
 permissions:
