@@ -3,7 +3,7 @@
 EDA del TFM: genera las figuras y las estadísticas de la memoria a partir del CSV acumulado.
 
 Uso:
-    python eda_tfm.py ruta/al/kick_streams_acumulado.csv [carpeta_salida]
+    python eda_kick_gta6_tfm.py ruta/al/kick_streams_acumulado.csv [carpeta_salida]
 
 Salida (por defecto en ./salida_eda):
     figuras/fig_*.png        figuras usadas en la memoria (se pueden regenerar con el dataset completo)
@@ -71,9 +71,9 @@ g = df.groupby("t")
 snap = pd.DataFrame({
     "directos": g.size(), "espectadores": g["viewers"].sum(), "max_canal": g["viewers"].max(),
     "mediana": g["viewers"].median(),
-    "top10": g.apply(lambda x: x.nlargest(10, "viewers")["viewers"].sum() / x["viewers"].sum()),
-    "top50": g.apply(lambda x: x.nlargest(50, "viewers")["viewers"].sum() / x["viewers"].sum()),
-    "ge10": g.apply(lambda x: int((x["viewers"] >= 10).sum())),
+    "top10": g["viewers"].apply(lambda v: v.nlargest(10).sum() / v.sum()),
+    "top50": g["viewers"].apply(lambda v: v.nlargest(50).sum() / v.sum()),
+    "ge10": g["viewers"].apply(lambda v: int((v >= 10).sum())),
 })
 S["directos_por_snapshot"] = {"min": int(snap.directos.min()), "max": int(snap.directos.max()),
                               "media": round(snap.directos.mean())}
