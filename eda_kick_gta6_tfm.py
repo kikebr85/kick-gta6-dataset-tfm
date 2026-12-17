@@ -146,7 +146,7 @@ S["snaps_por_directo"] = {"media": round(n_obs.mean(), 2), "mediana": float(n_ob
                           "uno_pct": round((n_obs == 1).mean() * 100, 1),
                           "cinco_o_mas_pct": round((n_obs >= 5).mean() * 100, 1),
                           "todos_pct": round((n_obs == len(snaps)).mean() * 100, 2),
-                          "todos_n": int((n_obs == len(snaps)).sum())}
+                          "todos_n": int((n_obs == len(snaps)).sum()), "max": int(n_obs.max())}
 d = df.sort_values(["livestream_id", "i"]).copy()
 d["i_sig"] = d.groupby("livestream_id")["i"].shift(-1)
 d["v_sig"] = d.groupby("livestream_id")["viewers"].shift(-1)
