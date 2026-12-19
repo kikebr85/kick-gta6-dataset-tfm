@@ -115,6 +115,7 @@ serie = serie.reindex(range(n_slots))
 serie["hueco"] = serie["viewers_total"].isna()
 serie = serie.interpolate(limit=2, limit_direction="both")        # huecos aislados, si los hay
 serie.index = pd.DatetimeIndex([t0 + pd.Timedelta(hours=int(i)) for i in serie.index], name="ts_utc")
+S["rejilla"]["horas_hueco"] = [t.strftime("%Y-%m-%d %H:%M") for t in serie.index[serie["hueco"]]]
 serie.to_csv(out / "serie_horaria.csv")
 S["serie_columnas"] = [c for c in serie.columns]
 
@@ -134,20 +135,26 @@ for c in ["mediana", "top10_share", "n_ge10", "kw_share", "nuevos_pct"] + [f"sha
 h = serie.index.hour
 F["hora_sin"] = np.sin(2 * np.pi * h / 24); F["hora_cos"] = np.cos(2 * np.pi * h / 24)
 F["fin_de_semana"] = (serie.index.dayofweek >= 5).astype(int)
-y = ly.rename("objetivo_log")
-datos = pd.concat([F, y], axis=1).dropna()
+y = ly.rename("objetivo_log")                       # log(1 + audiencia total) en la hora t
+y_dif = (ly - ly.shift(1)).rename("objetivo_dif")   # incremento logarítmico respecto a la hora anterior
+datos = pd.concat([F, y, y_dif], axis=1).dropna()
 FEATS = list(F.columns)
 S["features_totales"] = len(FEATS); S["features_lista"] = FEATS
+# Horas sin snapshot (interpoladas): se conservan como entrada de retardos, pero no como objetivo
+datos["hueco_objetivo"] = serie["hueco"].reindex(datos.index).astype(bool)
 S["filas_utiles"] = len(datos); S["filas_perdidas_por_retardos"] = len(serie) - len(datos)
+S["objetivos_interpolados"] = int(datos["hueco_objetivo"].sum())
 
 # ============================================================ 5. partición cronológica
 n = len(datos); n_tr = int(P_TRAIN * n); n_va = int(P_VAL * n); n_te = n - n_tr - n_va
 conj = np.array(["train"] * n_tr + ["val"] * n_va + ["test"] * n_te)
 datos["conjunto"] = conj
 f = lambda ts: ts.strftime("%Y-%m-%d %H:%M")
-S["particion"] = {k: {"n": int((conj == k).sum()), "inicio": f(datos.index[conj == k][0]), "fin": f(datos.index[conj == k][-1])}
+S["particion"] = {k: {"n": int((conj == k).sum()), "n_eval": int(((conj == k) & ~datos["hueco_objetivo"].values).sum()),
+                      "inicio": f(datos.index[conj == k][0]), "fin": f(datos.index[conj == k][-1])}
                   for k in ("train", "val", "test")}
-tr = datos[datos["conjunto"] == "train"]; va = datos[datos["conjunto"] == "val"]; te = datos[datos["conjunto"] == "test"]
+ok = ~datos["hueco_objetivo"]
+tr = datos[(datos["conjunto"] == "train") & ok]; va = datos[(datos["conjunto"] == "val") & ok]; te = datos[(datos["conjunto"] == "test") & ok]
 S["particion_max"] = {k: int(serie.loc[datos.index[conj == k], "viewers_total"].max()) for k in ("train", "val", "test")}
 S["serie_max"] = int(serie["viewers_total"].max())
 tscv = TimeSeriesSplit(n_splits=5)
@@ -158,7 +165,7 @@ S["validacion_cruzada"] = [{"pliegue": i + 1, "entrenamiento": int(len(a)), "val
 constantes = [c for c in FEATS if tr[c].nunique() <= 1]        # sin variación en entrenamiento: no informan
 FEATS_OK = [c for c in FEATS if c not in constantes]
 S["constantes_en_train"] = constantes
-rho_y = tr[FEATS_OK].apply(lambda c: c.corr(tr["objetivo_log"], method="spearman"))
+rho_y = tr[FEATS_OK].apply(lambda c: c.corr(tr["objetivo_dif"], method="spearman"))
 orden = rho_y.abs().sort_values(ascending=False).index.tolist()
 corr = tr[FEATS_OK].corr(method="spearman").abs()
 mantener, quitadas = [], []
@@ -168,8 +175,8 @@ for c in orden:
      if pareja else mantener.append(c))
 S["seleccion"] = {"umbral_colinealidad": UMBRAL_COLINEAL, "tras_filtro": len(mantener), "quitadas": quitadas, "constantes": constantes}
 rf = RandomForestRegressor(n_estimators=300, min_samples_leaf=2, random_state=SEED, n_jobs=1)
-rf.fit(tr[mantener], tr["objetivo_log"])
-pi = permutation_importance(rf, va[mantener], va["objetivo_log"], n_repeats=30, random_state=SEED,
+rf.fit(tr[mantener], tr["objetivo_dif"])
+pi = permutation_importance(rf, va[mantener], va["objetivo_dif"], n_repeats=30, random_state=SEED,
                             scoring="neg_mean_absolute_error", n_jobs=1)
 imp = pd.DataFrame({"variable": mantener, "perm_media": pi.importances_mean, "perm_std": pi.importances_std,
                     "impureza": rf.feature_importances_, "rho_spearman": rho_y[mantener].values}).sort_values("perm_media", ascending=False)
@@ -196,9 +203,9 @@ for nom, d in (("val", va), ("test", te)):
 # fig 9: importancia de variables
 top = imp.head(10).iloc[::-1]
 fig, ax = plt.subplots(1, 2, figsize=(6.4, 3.3), sharey=True)
-ax[0].barh(top["variable"], top["rho_spearman"].abs(), color=AZUL); ax[0].set_xlabel("|ρ de Spearman| con el objetivo (train)")
+ax[0].barh(top["variable"], top["rho_spearman"].abs(), color=AZUL); ax[0].set_xlabel("|ρ de Spearman| con el incremento\nlogarítmico (train)")
 ax[1].barh(top["variable"], top["perm_media"], xerr=top["perm_std"], color=NARANJA, ecolor=GRIS)
-ax[1].set_xlabel("Importancia por permutación (val)\n(aumento del MAE en log)")
+ax[1].set_xlabel("Importancia por permutación (val)\n(aumento del MAE del incremento)")
 for a in ax: a.tick_params(axis="y", labelsize=7)
 guardar(fig, "fig_09_importancia_variables")
 
@@ -210,6 +217,9 @@ for nom, color, etiq in (("train", AZUL, "Entrenamiento"), ("val", NARANJA, "Val
     ax.plot(ix, y_real.loc[ix] / 1000, color=color, lw=1.8, label=etiq)
     ax.axvspan(ix[0], ix[-1], color=color, alpha=0.08)
 ax.axvspan(serie.index[0], datos.index[0], color=GRIS, alpha=0.12, label="Solo retardos")
+if serie["hueco"].any():
+    ih = serie.index[serie["hueco"]]
+    ax.scatter(ih, y_real.loc[ih] / 1000, marker="x", color="#c0392b", zorder=5, label="Hora interpolada")
 ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=5, maxticks=9)); ax.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m\n%H:%M"))
 ax.set_ylabel("Espectadores totales (miles)"); ax.set_xlabel("Snapshot (UTC)"); ax.legend(frameon=False, ncol=4, fontsize=7, loc="lower center", bbox_to_anchor=(0.5, 1.0))
 guardar(fig, "fig_10_particion")
