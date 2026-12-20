@@ -19,12 +19,16 @@ Protocolo (el mismo para todos los modelos):
     Los modelos de aprendizaje automático estiman el incremento logarítmico respecto a la hora anterior,
     Δ = log(1+y_t) − log(1+y_{t−1}), y la predicción se reconstruye sumándolo a la audiencia de t−1.
   * Las horas interpoladas (sin snapshot) no se usan para ajustar ni para evaluar.
+  * SARIMA solo se elige entre ajustes que han convergido, y se informa de cuántos no lo hicieron.
+  * Se calcula un intervalo bootstrap (por bloques) de la mejora del MAE de prueba respecto a la persistencia.
   * Métricas (MAE, RMSE, MAPE) en la escala original de espectadores.
 
 Salida (en la carpeta indicada): estadisticas_modelos.json, predicciones.csv y figuras/fig_12 a fig_16.
 Dependencias: pip install numpy pandas matplotlib scikit-learn statsmodels xgboost lightgbm optuna shap tensorflow
 Cada modelo se ejecuta de forma independiente: si falta una librería o un modelo falla, se informa y se continúa.
 """
+import os
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")      # oculta los mensajes informativos de TensorFlow
 import argparse
 import json
 import random
@@ -112,6 +116,7 @@ def reconstruir(indice, dif_pred):
 
 RES, PRED = {}, {}
 def registrar(nombre, pred_val, pred_test, extra=None, t0=None):
+    pred_val, pred_test = pred_val.dropna(), pred_test.dropna()      # por seguridad: sin predicciones ausentes
     r = {"estado": "ok", "val": metricas(y_real.loc[pred_val.index], pred_val),
          "test": metricas(y_real.loc[pred_test.index], pred_test)}
     r.update(extra or {})
@@ -200,31 +205,42 @@ def correr_sarima():
         tendencia = "c" if (orden[1] == 0 and est[1] == 0) else None
         mod = SARIMAX(endog.iloc[:fin_ajuste + 1], order=orden, seasonal_order=est, trend=tendencia,
                       enforce_stationarity=False, enforce_invertibility=False)
-        res = mod.fit(disp=False, maxiter=100)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = mod.fit(disp=False, maxiter=100)
+            conv = bool((getattr(res, "mle_retvals", None) or {}).get("converged", True))
+            if not conv:        # segundo intento: parte de los parámetros hallados y con más iteraciones
+                res = mod.fit(start_params=res.params, disp=False, maxiter=300)
+                conv = bool((getattr(res, "mle_retvals", None) or {}).get("converged", True))
         ext = res.append(endog.iloc[fin_ajuste + 1:fin_pred + 1], refit=False)
         pm = ext.get_prediction(start=ini_pred, end=fin_pred).predicted_mean
-        return res, pm
+        return res, pm, conv
 
     candidatos = []
     for o in ordenes:
         for e in estac:
             try:
-                _, pm = ajustar_pred(fin_tr, ini_va, fin_va, o, e)
+                _, pm, conv = ajustar_pred(fin_tr, ini_va, fin_va, o, e)
                 pred = pd.Series(np.expm1(pm.values), index=serie.index[ini_va:fin_va + 1]).loc[IDX["val"]]
                 mae = float(np.mean(np.abs(y_real.loc[pred.index] - pred)))
-                if np.isfinite(mae): candidatos.append((mae, o, e))
+                if np.isfinite(mae): candidatos.append((mae, o, e, conv))
             except Exception as exc:
                 print(f"    SARIMA{o}x{e}: fallo ({str(exc)[:60]})")
     if not candidatos: raise RuntimeError("Ningún SARIMA candidato pudo ajustarse")
-    candidatos.sort(key=lambda c: c[0]); mae_v, orden, est = candidatos[0]
-    _, pmv = ajustar_pred(fin_tr, ini_va, fin_va, orden, est)
+    no_conv = sum(1 for c in candidatos if not c[3])
+    reserva = [c for c in candidatos if c[3]]                  # solo se eligen ajustes que han convergido
+    grupo = reserva if reserva else candidatos
+    grupo.sort(key=lambda c: c[0]); mae_v, orden, est, _ = grupo[0]
+    _, pmv, conv_v = ajustar_pred(fin_tr, ini_va, fin_va, orden, est)
     pv = pd.Series(np.expm1(pmv.values), index=serie.index[ini_va:fin_va + 1]).loc[IDX["val"]]
-    res2, pmt = ajustar_pred(fin_va, ini_te, fin_te, orden, est)
+    res2, pmt, conv_t = ajustar_pred(fin_va, ini_te, fin_te, orden, est)
     pt = pd.Series(np.expm1(pmt.values), index=serie.index[ini_te:fin_te + 1]).loc[IDX["test"]]
     resid = pd.Series(res2.resid, index=serie.index[:fin_va + 1]).iloc[VENTANA:].dropna()
     lb = acorr_ljungbox(resid, lags=[24], return_df=True)
     extra = {"parametros": {"orden": list(orden), "estacional": list(est)}, "ljung_box_p_lag24": round(float(lb["lb_pvalue"].iloc[0]), 4),
-             "candidatos_evaluados": len(candidatos), "criterio": "MAE en validación (predicción a una hora)"}
+             "candidatos_evaluados": len(candidatos), "criterio": "MAE en validación (predicción a una hora)",
+             "convergencia": {"candidatos_sin_convergencia": no_conv, "elegido_val_converge": conv_v, "elegido_final_converge": conv_t,
+                              "seleccion_solo_entre_convergidos": bool(reserva)}}
     registrar("SARIMA", pv, pt, extra, t0)
     fig, ax = plt.subplots(1, 2, figsize=(6.4, 2.8))
     plot_acf(resid, lags=48, ax=ax[0], color=AZUL, title="Autocorrelación de los residuos")
@@ -307,11 +323,29 @@ MODELOS_ML = [n for n in EJEC if n not in ("Persistencia", "Estacional ingenuo (
 if not MODELOS_ML:
     print("\nNingún modelo se ha ejecutado; se guardan solo las líneas base.")
 
+def ic_mejora(pred, n_boot=5000, bloque=4):
+    """Bootstrap por bloques de la diferencia de error absoluto (persistencia − modelo) en prueba: >0 = mejora."""
+    idx = pred.index
+    d = (y_real.loc[idx] - y_real.shift(1).loc[idx]).abs().values - (y_real.loc[idx] - pred.values).abs().values
+    n = len(d); rng = np.random.default_rng(SEMILLA); nb = int(np.ceil(n / bloque)); medias = np.empty(n_boot)
+    for b in range(n_boot):
+        ini = rng.integers(0, n - bloque + 1, nb)
+        medias[b] = np.concatenate([d[i:i + bloque] for i in ini])[:n].mean()
+    lo, hi = np.percentile(medias, [2.5, 97.5])
+    return {"dif_media": round(float(d.mean())), "ic95": [round(float(lo)), round(float(hi))], "prob_mejora": round(float((medias > 0).mean()), 3)}
+for n in MODELOS_ML:
+    try: RES[n]["mejora_mae_prueba_vs_persistencia"] = ic_mejora(PRED[n].loc[IDX["test"]])
+    except Exception as exc: print(f"  [aviso] no se pudo calcular el intervalo para {n}: {exc}")
+
 # mejora respecto a la persistencia y mejor modelo por validación
 mae_p = {c: RES["Persistencia"][c]["MAE"] for c in ("val", "test")}
 for n in EJEC:
     RES[n]["mejora_vs_persistencia_pct"] = {c: round((1 - RES[n][c]["MAE"] / mae_p[c]) * 100, 1) for c in ("val", "test")}
 mejor = min(MODELOS_ML, key=lambda n: RES[n]["val"]["MAE"]) if MODELOS_ML else None
+mejor_prueba = min(MODELOS_ML, key=lambda n: RES[n]["test"]["MAE"]) if MODELOS_ML else None
+# En SARIMA y en las redes recurrentes la validación se usa para elegir hiperparámetros o parar el entrenamiento:
+# su MAE de validación es optimista frente al de los árboles (cuyos hiperparámetros se eligen con validación cruzada en entrenamiento).
+VAL_OPTIMISTA = [n for n in ("SARIMA", "LSTM", "GRU") if n in MODELOS_ML]
 
 # errores por franja horaria (UTC) en validación + prueba
 FRANJAS = {"00-06": (0, 6), "06-12": (6, 12), "12-18": (12, 18), "18-24": (18, 24)}
@@ -384,8 +418,9 @@ for n in RES:
 S = {"generado": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M UTC"), "semilla": SEMILLA, "rapido": args.rapido, "entorno": ENTORNO,
      "variables_usadas": FEAT, "ventana_horas": VENTANA, "objetivo_ml": "incremento logarítmico respecto a la hora anterior",
      "observaciones_evaluables": {k: int(len(v)) for k, v in IDX.items()},
-     "modelos": RES, "mejor_por_validacion": mejor, "mejor_por_familia": mejores, "franjas_mae_val_test": franjas, "interpretabilidad": shap_top}
+     "modelos": RES, "mejor_por_validacion": mejor, "mejor_por_prueba": mejor_prueba, "validacion_optimista_en": VAL_OPTIMISTA, "mejor_por_familia": mejores, "franjas_mae_val_test": franjas, "interpretabilidad": shap_top}
 (out / "estadisticas_modelos.json").write_text(json.dumps(S, ensure_ascii=False, indent=2, default=conv), encoding="utf-8")
 pd.DataFrame({"real": y_real.loc[vt], "conjunto": ["val"] * len(IDX["val"]) + ["test"] * len(IDX["test"]),
               **{n: PRED[n].reindex(vt) for n in EJEC}}).to_csv(out / "predicciones.csv")
-print(f"\nGuardado: {out / 'estadisticas_modelos.json'} | mejor por validación: {mejor}")
+print(f"\nGuardado: {out / 'estadisticas_modelos.json'} | mejor por validación: {mejor} | mejor por prueba: {mejor_prueba}")
+if VAL_OPTIMISTA: print(f"Nota: el MAE de validación de {', '.join(VAL_OPTIMISTA)} es optimista (se usa para ajustar el modelo); compara los modelos con el MAE de prueba.")
