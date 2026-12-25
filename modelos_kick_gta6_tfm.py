@@ -212,6 +212,9 @@ def correr_sarima():
             if not conv:        # segundo intento: parte de los parámetros hallados y con más iteraciones
                 res = mod.fit(start_params=res.params, disp=False, maxiter=300)
                 conv = bool((getattr(res, "mle_retvals", None) or {}).get("converged", True))
+            if not conv:        # tercer intento con otro optimizador (Powell), más lento pero más robusto
+                res = mod.fit(start_params=res.params, method="powell", disp=False, maxiter=500)
+                conv = bool((getattr(res, "mle_retvals", None) or {}).get("converged", True))
         ext = res.append(endog.iloc[fin_ajuste + 1:fin_pred + 1], refit=False)
         pm = ext.get_prediction(start=ini_pred, end=fin_pred).predicted_mean
         return res, pm, conv
